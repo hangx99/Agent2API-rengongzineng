@@ -2,8 +2,8 @@
 
 # Agent2API
 
-> [!CAUTION]
-> **资源下载：如需下载编译好的安装包（Releases），请前往原仓库：** [**aimod-cc/Agent2API Releases**](https://github.com/aimod-cc/Agent2API/releases/)
+> [!NOTE]
+> $\color{red}{\textbf{资源下载：如需下载编译好的安装包（Releases），请前往原仓库：}}$ [**aimod-cc/Agent2API Releases**](https://github.com/aimod-cc/Agent2API/releases/)
 
 **AI 路由网关 + Agent 客户端接管，统一管理模型接口与本机客户端配置**
 
