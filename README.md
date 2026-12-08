@@ -2,6 +2,8 @@
 
 # Agent2API
 
+> **资源下载**：如需下载编译好的安装包（Releases），请前往原仓库：[aimod-cc/Agent2API Releases](https://github.com/aimod-cc/Agent2API/releases/)
+
 **An AI routing gateway with Agent client takeover, unifying model APIs and local client configuration**
 
 **English** | [简体中文](./docs/README.zh-CN.md) | [繁體中文](./docs/README.zh-Hant.md) | [日本語](./docs/README.ja.md) | [한국어](./docs/README.ko.md) | [Português (BR)](./docs/README.pt-BR.md)
