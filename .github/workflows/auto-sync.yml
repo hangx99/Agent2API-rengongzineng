@@ -1,0 +1,56 @@
+name: Auto Sync Upstream
+
+on:
+  schedule:
+    # 每月 5号、15号、25号 UTC 03:37（北京时间 11:37）自动运行，约每10天一次
+    - cron: '37 3 5,15,25 * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    env:
+      # 👇 1. 只需修改这里：填你要追踪的【源项目 GitHub 地址】（末尾带 .git）
+      UPSTREAM_REPO: "https://github.com/aimod-cc/Agent2API.git"
+      # 👇 2. 冲突策略：theirs = 完全跟随源项目(普通仓库用)；ours = 保留我的修改(daily-feed用)
+      SYNC_MODE: "theirs"
+    steps:
+      - name: Checkout current repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN || github.token }}
+
+      - name: Sync with upstream
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream "${UPSTREAM_REPO}" || git remote set-url upstream "${UPSTREAM_REPO}"
+
+          # 自动识别源仓库默认分支（自动兼容 main 或 master）
+          UPSTREAM_BRANCH=$(git ls-remote --symref "${UPSTREAM_REPO}" HEAD | awk '/^ref:/ {sub(/refs\/heads\//, "", $2); print $2; exit}')
+          UPSTREAM_BRANCH="${UPSTREAM_BRANCH:-main}"
+          echo "检测到源仓库分支: ${UPSTREAM_BRANCH}"
+
+          git fetch upstream "${UPSTREAM_BRANCH}"
+
+          # 检查是否有新提交，没有更新就跳过，不产生垃圾记录
+          LOCAL_HEAD=$(git rev-parse HEAD)
+          UPSTREAM_HEAD=$(git rev-parse "upstream/${UPSTREAM_BRANCH}")
+          if git merge-base --is-ancestor "${UPSTREAM_HEAD}" "${LOCAL_HEAD}"; then
+            echo "✅ 当前已是最新版本，无需更新。"
+            exit 0
+          fi
+
+          if [ "${SYNC_MODE}" = "ours" ]; then
+            git merge -X ours "upstream/${UPSTREAM_BRANCH}" --allow-unrelated-histories -m "chore: auto sync upstream (keep ours)"
+          else
+            git merge -X theirs "upstream/${UPSTREAM_BRANCH}" --allow-unrelated-histories -m "chore: auto sync upstream (follow upstream)"
+          fi
+
+          git push origin "HEAD:${GITHUB_REF_NAME}"
+          echo "🚀 已成功同步源仓库最新代码！"
