@@ -27,10 +27,14 @@ mod backend;
 mod bridge;
 mod client_update;
 mod commands;
+mod crash_marker;
 mod desktop_client;
 mod deepseek_login;
 mod doubaowork_login;
 mod exit;
+mod float_island;
+#[cfg(target_os = "windows")]
+mod float_island_win;
 mod gateway;
 mod graphics;
 mod legacy_install;
@@ -223,6 +227,7 @@ pub(crate) fn show_and_focus_main_window(app: &AppHandle, window: &tauri::Webvie
         hwnd
     };
 
+    tray::sync_macos_dock_visibility(app, true);
     let _ = window.unminimize();
     let _ = window.show();
     let _ = window.set_focus();
@@ -336,14 +341,16 @@ fn create_main_window(app: &AppHandle, show_on_ready: bool) -> tauri::Result<tau
         .title_bar_style(tauri::TitleBarStyle::Overlay)
         .hidden_title(true)
         // 圆点位置：x 是首颗圆点到窗口左边缘的距离（系统标准就是 20），
-        // y 是 wry 的 inset 语义 —— 它按 `圆点高 + y` 收窄标题栏容器、让三颗
-        // 圆点在其中垂直居中，所以 20 落在我们那条 32px 标题条里正好上下各
-        // 留 10px。不给这个值就走系统默认（按系统标题栏高度摆，Big Sur+ 是
-        // 28pt），在 32px 的条里会偏高约 2px。
+        // y 是 tao 的 inset 语义 —— `inset_traffic_lights` 按
+        // `title_bar_frame_height = close_rect.size.height + y` 设定标题栏容器高度
+        // 并让三颗圆点在其中垂直居中。macOS `NSWindowButton::CloseButton` 的
+        // frame 高度为 16pt（视觉圆点 12pt，frame 含上下留白共 16pt），
+        // 因此 y = 16.0 时容器高 `16 + 16 = 32pt`，红绿灯垂直中心落在 16pt，
+        // 与前端 32px 标题条文字精确垂直居中对齐。
         // 注意这里定的是**逻辑点**，不随界面缩放（设置里的 80%–130%）变化 ——
         // 缩放会改变那条 32px 标题条的逻辑高度，此时圆点不再严格居中（最多
         // 偏 5pt 上下），可接受；系统没给运行时改这个位置的接口。
-        .traffic_light_position(tauri::LogicalPosition::new(20.0, 20.0));
+        .traffic_light_position(tauri::LogicalPosition::new(20.0, 16.0));
 
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let builder = WebviewWindowBuilder::new(app, MAIN_WINDOW_LABEL, WebviewUrl::App(remote::page().into()))
@@ -598,6 +605,9 @@ fn install_desktop_runtime() {
 }
 
 pub fn run() {
+    // 崩溃现场（issue #463）：`panic = "abort"` 下进程会无声秒退，
+    // 这条钩子让 panic 位置先落进日志再 abort。必须早于任何可能 panic 的初始化。
+    server::crash_report::install();
     if std::env::args_os().nth(1).is_some_and(|arg| {
         arg == server::core::plugin_host::ANTIGRAVITY_MCP_BRIDGE_ARG
     }) {
@@ -682,6 +692,7 @@ pub fn run() {
             commands::pick_folder,
             commands::pick_agent_config_file,
             desktop_client::pick_desktop_client,
+            desktop_client::pick_bun_executable,
             commands::get_app_settings,
             graphics::get_graphics_settings,
             graphics::save_graphics_settings,
@@ -706,10 +717,22 @@ pub fn run() {
             commands::run_installer,
             commands::update_install_preflight,
             commands::open_update_download_dir,
+            float_island::float_island_show,
+            float_island::float_island_hide,
+            float_island::float_island_toggle,
+            float_island::float_island_is_visible,
+            float_island::float_island_set_bounds,
+            float_island::float_island_set_hitbox,
+            float_island::float_island_open_main,
+            float_island::float_island_open_web,
             client_update::client_update_status,
             client_update::client_update_check,
             client_update::client_update_get_channels,
             client_update::client_update_set_channels,
+            client_update::client_update_get_schedule,
+            client_update::client_update_set_schedule,
+            client_update::client_update_get_proxy,
+            client_update::client_update_set_proxy,
             client_update::client_update_download,
             client_update::client_update_progress,
             client_update::client_update_cancel,
@@ -760,6 +783,10 @@ pub fn run() {
                 }
             }
 
+            // 配置目录迁移完成后立刻打开本地轮转日志（`{config_dir}/logs/server.log`，8MB 轮转），
+            // 确保桌面端在无控制台环境下也能留下完整的启动、运行与崩溃现场（issue #463）。
+            server::logging::init_file_sink();
+
             // 设置先读一次并缓存：窗口事件回调是同步的，需要立即拿到
             // close_to_tray 才能决定关窗是隐藏还是退出；lightweight 同理 ——
             // 它决定关窗是「销毁窗口」还是「隐藏」。#188：早先只缓存了前者，
@@ -778,6 +805,8 @@ pub fn run() {
                 let state = app.state::<AppState>();
                 state.window.set_close_to_tray(app_settings.close_to_tray);
                 state.window.set_lightweight(app_settings.lightweight_mode);
+                state.window.set_show_tray_icon(app_settings.show_tray_icon);
+                state.window.set_hide_dock_when_minimized(app_settings.hide_dock_when_minimized);
             }
 
             // ── 另一份实例已在别的登录会话里运行（issue #737）──────────
@@ -791,6 +820,10 @@ pub fn run() {
                 refuse_duplicate_instance(&handle, sibling_pid);
                 return Ok(());
             }
+
+            // 登记本次桌面端运行标记；若上次标记未清理，说明上次疑似异常退出（issue #463）。
+            let previous_unclean_exit =
+                crash_marker::begin_session(&handle.package_info().version.to_string());
 
             // ── 旧「当前用户」级安装的清理 + 自启登记刷新（1.x → perMachine 迁移）──
             // 安装器改成 perMachine 后以管理员身份运行，此时 `%LOCALAPPDATA%` 与
@@ -843,9 +876,11 @@ pub fn run() {
                 }
             });
 
-            // 托盘先建好再建窗口：开机自启不显示窗口，托盘是唯一入口
-            if let Err(error) = tray::create(&handle) {
-                eprintln!("[tray] 创建托盘图标失败: {error}");
+            // 托盘先建好再建窗口：开机自启不显示窗口，托盘是唯一入口（macOS 关闭托盘图标时跳过）
+            if !cfg!(target_os = "macos") || app_settings.show_tray_icon {
+                if let Err(error) = tray::create(&handle) {
+                    eprintln!("[tray] 创建托盘图标失败: {error}");
+                }
             }
 
             // 主窗口先建好并加载界面，后端在后台异步拉起，
@@ -870,13 +905,50 @@ pub fn run() {
             // create_main_window 一处声明：轻量模式下托盘重建也走它，
             // 两边必须长得一模一样。
             let autostarted = launched_by_autostart() && !switching_server;
-            if !(autostarted && app_settings.lightweight_mode) {
-                create_main_window(&handle, !autostarted)?;
+            let launch_island_only = app_settings.float_island_enabled
+                && app_settings.float_island_launch_only
+                && !switching_server;
+            let effective_lightweight = app_settings.lightweight_mode
+                && (!cfg!(target_os = "macos") || app_settings.show_tray_icon);
+            let show_main_on_launch = !autostarted && !launch_island_only;
+            if !(autostarted && effective_lightweight) {
+                create_main_window(&handle, show_main_on_launch)?;
+            }
+            tray::sync_macos_dock_visibility(&handle, show_main_on_launch);
+            if app_settings.float_island_enabled {
+                float_island::spawn_show(&handle);
             }
 
+            let unclean_exit_log = previous_unclean_exit.map(|unclean| {
+                let log_path = server::logging::log_file_path_public();
+                let log_path_display = log_path.display().to_string();
+                if !autostarted {
+                    let message = native_ui::text(native_ui::TextKey::UncleanExitMessage)
+                        .replace("{path}", &log_path_display);
+                    handle
+                        .dialog()
+                        .message(message)
+                        .title(native_ui::text(native_ui::TextKey::UncleanExitTitle))
+                        .kind(MessageDialogKind::Warning)
+                        .buttons(MessageDialogButtons::OkCustom(
+                            native_ui::text(native_ui::TextKey::Ok).to_string(),
+                        ))
+                        .show(|_| {});
+                }
+                format!(
+                    "⚠️ 检测到上次桌面端疑似异常退出（{}），本次已重新启动；完整运行日志位于：{}",
+                    unclean.summary(),
+                    log_path_display
+                )
+            });
+
             if remote::remote() {
+                if let Some(message) = unclean_exit_log {
+                    server::logging::log_with_level("[Crash]", &message, "warn");
+                }
                 startup::stop(); // 纯客户端不初始化本机数据库、插件、定时任务或监听端口。
                 remote::client_collectors_sync::spawn_background_loop();
+                client_update::spawn_background_loop(handle.clone());
                 return Ok(());
             }
 
@@ -884,6 +956,9 @@ pub fn run() {
             // 显式投递到配置了大栈的 desktop_runtime，避免极端情况下落到 Tauri 默认小栈上。
             desktop_runtime().spawn(async move {
                 let started = backend::ensure_ready(&handle).await;
+                if let Some(message) = unclean_exit_log {
+                    server::logging::log_with_level("[Crash]", &message, "warn");
+                }
                 exit::startup_result(&handle, started);
             });
 
@@ -899,6 +974,13 @@ pub fn run() {
                 event: tauri::WindowEvent::CloseRequested { api, .. },
                 ..
             } => {
+                if label == float_island::FLOAT_ISLAND_LABEL {
+                    if !exit::allowed(&app.state::<AppState>()) {
+                        api.prevent_close();
+                        float_island::hide(app);
+                    }
+                    return;
+                }
                 if label != MAIN_WINDOW_LABEL {
                     return;
                 }
@@ -911,18 +993,22 @@ pub fn run() {
                 if state.window.close_to_tray() && !exit::requested(&state) {
                     let _ = state.window.take_reveal_pending();
                     if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
-                        if state.window.lightweight() {
+                        let effective_lightweight = state.window.lightweight()
+                            && (!cfg!(target_os = "macos") || state.window.show_tray_icon());
+                        if effective_lightweight {
                             // 轻量模式：直接销毁窗口 —— WebView2 那 6 个进程
                             // 随之退出（释放约 200MB 常驻内存），网关在进程内
                             // 不受影响。销毁后 `ExitRequested` 由下面的分支拦下
                             // （close_to_tray 开着 → prevent_exit，进程留在托盘），
-                            // 托盘点击时由 `ensure_main_window` 按同一份参数重建。
+                            // 托盘或 macOS 程序坞点击时由 `ensure_main_window` 按同一份参数重建。
                             let _ = window.destroy();
+                            tray::sync_macos_dock_visibility(app, false);
                         } else if state.window.webview_update_pending() {
                             // WebView2 Evergreen 已在后台更新：趁用户收起窗口到托盘时
                             // 先隐藏再在后台静默重建，无感切换到新版运行时且不打断网关。
                             let _ = window.hide();
                             sync_window_visibility(app, true);
+                            tray::sync_macos_dock_visibility(app, false);
                             rebuild_main_window(
                                 app,
                                 false,
@@ -933,6 +1019,7 @@ pub fn run() {
                         } else {
                             let _ = window.hide();
                             sync_window_visibility(app, true);
+                            tray::sync_macos_dock_visibility(app, false);
                         }
                     }
                 } else if !exit::exit_in_flight(&state) {
@@ -960,12 +1047,25 @@ pub fn run() {
                 event: tauri::WindowEvent::Destroyed,
                 ..
             } => {
+                if label == float_island::FLOAT_ISLAND_LABEL {
+                    tray::sync_float_island_checked(app, false);
+                    return;
+                }
                 if label != MAIN_WINDOW_LABEL {
                     return;
                 }
                 let state = app.state::<AppState>();
                 state.window.set_hidden(true);
                 state.window.notify_main_destroyed();
+            }
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Reopen {
+                has_visible_windows,
+                ..
+            } => {
+                if !has_visible_windows {
+                    tray::show_main_window(app);
+                }
             }
             tauri::RunEvent::ExitRequested { api, code, .. } => {
                 exit::on_exit_requested(app, &api, code);

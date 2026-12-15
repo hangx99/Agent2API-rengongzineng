@@ -131,6 +131,10 @@ export type AppState = {
   /** 轻量模式：关窗销毁界面进程（释放 WebView2 内存），托盘按需重建 */
   lightweightMode: boolean
   hardwareAcceleration: boolean
+  floatIslandEnabled: boolean
+  floatIslandLaunchOnly: boolean
+  showTrayIcon: boolean
+  hideDockWhenMinimized: boolean
   /** 本机在局域网里的 IP（查不到为 null，地址展示退化为占位符） */
   lanIp: string | null
   /** 网关端口（0 = 还没查到），拼局域网地址用 */
@@ -433,6 +437,10 @@ const INITIAL: SettingsSnapshot = {
     lanPanel: false,
     lightweightMode: false,
     hardwareAcceleration: true,
+    floatIslandEnabled: false,
+    floatIslandLaunchOnly: false,
+    showTrayIcon: true,
+    hideDockWhenMinimized: false,
     lanIp: null,
     port: 0,
     adminRegistered: null,
@@ -647,6 +655,10 @@ export function renderSettings(data?: unknown): void {
     lanPanel: record.lanPanel === true,
     lightweightMode: record.lightweightMode === true,
     hardwareAcceleration: record.hardwareAcceleration !== false,
+    floatIslandEnabled: record.floatIslandEnabled === true,
+    floatIslandLaunchOnly: record.floatIslandLaunchOnly === true,
+    showTrayIcon: record.showTrayIcon !== false,
+    hideDockWhenMinimized: record.hideDockWhenMinimized === true,
   })
 }
 
@@ -687,9 +699,13 @@ async function loadLanExtras(): Promise<void> {
  * 当前值 —— 旧实现读的是 DOM 里那个 checkbox 的 checked，等价。
  * 忙碌中早退时什么都不写：受控开关的 checked 来自快照，界面自动「还原这一下拨动」。
  */
-export async function saveToggle(kind: 'tray' | 'autostart' | 'lightweight', next: boolean): Promise<void> {
+export async function saveToggle(
+  kind: 'tray' | 'autostart' | 'lightweight' | 'floatIsland' | 'floatIslandLaunchOnly' | 'showTrayIcon' | 'hideDockWhenMinimized',
+  next: boolean,
+): Promise<void> {
   if (busyScope) { repaint(); return }
   const previous = snapshot.app
+  const nextShowTrayIcon = kind === 'showTrayIcon' ? next : previous.showTrayIcon
   const patch: AppSettings = {
     closeToTray: kind === 'tray' ? next : previous.closeToTray,
     autostart: kind === 'autostart' ? next : previous.autostart,
@@ -697,8 +713,16 @@ export async function saveToggle(kind: 'tray' | 'autostart' | 'lightweight', nex
     // 全量覆盖的 patch 里原样带上磁盘现值，避免把它悄悄抹掉
     lanAccess: previous.lanAccess,
     lanPanel: previous.lanPanel,
-    lightweightMode: kind === 'lightweight' ? next : previous.lightweightMode,
+    lightweightMode: !nextShowTrayIcon
+      ? false
+      : kind === 'lightweight' ? next : previous.lightweightMode,
     hardwareAcceleration: previous.hardwareAcceleration,
+    floatIslandEnabled: kind === 'floatIsland' ? next : previous.floatIslandEnabled,
+    floatIslandLaunchOnly: kind === 'floatIslandLaunchOnly' ? next : previous.floatIslandLaunchOnly,
+    showTrayIcon: nextShowTrayIcon,
+    hideDockWhenMinimized: !nextShowTrayIcon
+      ? false
+      : kind === 'hideDockWhenMinimized' ? next : previous.hideDockWhenMinimized,
   }
   beginBusy('app')
   publishApp(patch)
@@ -706,7 +730,15 @@ export async function saveToggle(kind: 'tray' | 'autostart' | 'lightweight', nex
     ? t('开机自动启动')
     : kind === 'lightweight'
       ? t('轻量模式')
-      : t('关闭窗口时最小化到托盘')
+      : kind === 'floatIsland'
+        ? t('桌面灵动岛悬浮窗')
+        : kind === 'floatIslandLaunchOnly'
+          ? t('启动时仅显示灵动岛')
+          : kind === 'showTrayIcon'
+            ? t('显示顶部菜单栏托盘图标')
+            : kind === 'hideDockWhenMinimized'
+              ? t('隐藏到托盘时隐藏程序坞图标')
+              : t('关闭窗口时最小化到托盘')
   try {
     const api = shared().workbuddyDesktop
     if (!api) throw new Error(t('主进程桥不可用'))
