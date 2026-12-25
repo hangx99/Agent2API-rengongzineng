@@ -104,6 +104,7 @@ my-provider-plugin/
 - `memory_mib`：合法范围 `8`–`256`，推荐统一填写 `128`。主程序运行期会兜底抬高（普通调用保底 `128` MiB、对话调用保底 `256` MiB），并按入站消息体积放大（每 1 MiB 消息按 8 MiB 计，封顶 1 GiB）；上限只是封顶，实例仍按实际需要增长，包自身声明得更高时以声明为准。
 - **单条消息上限**：主程序与插件之间一次调用的单条消息（入站请求、插件输出、插件发起的宿主调用、宿主回应）最大 **128 MiB**。SDK 通过 `a2a_message_limit` 导出向主程序上报该上限（由 `sdk::export_provider!` 自动生成）；用旧版 SDK 构建、没有这个导出的插件仍按 **16 MiB** 运行。详见[第六节](#六协议变更记录)。
 - **单次调用资源池**：经 `resources.v1` 分片写入、由主程序持有原字节的大正文，每次调用合计最大 **128 MiB**；SDK 在正文超过 1 MiB 时自动切换到该通道。
+- `sanitize_rules`（可选，3.6.11 之后支持）：静态声明该提供商专属的出站关键词替换规则（无需额外声明 `requires` 能力）。规则**仅对该插件自身生效**，不影响全局词表或其他提供商；单插件最多 **32 条**，每条 `id` 为 1–64 位字母/数字/`-`/`_` 且插件内唯一，`name` 最多 128 字符，`pattern` 非空且最多 1024 字符，`replacement` 最多 1024 字符（留空表示删除），`matchType` 支持 `"literal"`（默认）或 `"regex"`，`repeat` 仅正则删除可设为 `true`，`roles` 可选限定消息角色（`system` / `developer` / `user` / `assistant` / `tool` / `function`）。用户可在「设置 → 安全 → 关键词替换」查看、启停、编辑、删除或一键恢复插件默认规则，且用户删改不会被插件升级或重启覆盖。
 - `verified`：包级验收标记；未通过真实账号全链路验证前应设为 `false`。
 - `requires`：按需声明宿主能力，常用通用能力如下（有前置依赖的能力须一并声明）：
 
@@ -304,7 +305,58 @@ my-demo-provider-0.1.0-wasm32-unknown-unknown.zip
 
 ## 六、协议变更记录
 
+### 2026-12（3.7.4 之后）：`protocol.request` 协议转换上限对齐插件消息通道（128 MiB / 旧插件 16 MiB）并优化 413 与资源超限报错
+
+- **变更内容**
+  - **放宽请求协议转换上限**：`protocol.convert.v1` 中 `protocol.request` 的入参与转换结果 JSON 大小上限由原先硬编码的 **4 MiB** 调整为自动对齐当前插件调用的单条消息通道上限（新版 SDK 插件 **128 MiB**、未导出 `a2a_message_limit` 的旧版 SDK 插件 **16 MiB**，并预留 11 字节宿主回包信封）；`init` 握手契约新增 `limits.protocolRequestBytes`（128 MiB），原有 `limits.protocolOutputBytes`（4 MiB）继续保留用于流式响应分片输出（`protocol.push`）。
+  - **超限返回 413 而非 503**：`protocol.request` 超过通道上限时改用 `plugin_request_too_large` 错误码，网关映射为 HTTP **413**（不可重试的 `BadRequest` 硬停止），并明确给出体积、上限与操作建议（对话场景提示新建会话或减少图片，旧插件同步提示更新插件），避免客户端将尺寸超限误当 503 临时故障反复重试。
+  - **补齐资源超限诊断透传**：完善 `plugin_resource_limit` 的宿主内置错误文案白名单（覆盖流式协议转换、运行内存预算、资源池、图片入场、调用次数与临时状态等所有宿主限制），且未知兜底分支会在服务端日志与非严格提供商错误中保留清洗后的底层原因，不再默默吞掉真实报错。
+- **生效版本**：主程序 `3.7.4` 之后的发布版本及内置「Agent2API 插件制作」Skill（`1.0.12`）。
+- **兼容性与迁移**
+  - **既有插件 100% 向后兼容，无需修改或重新打包**：`pack.json`（`protocol: 1`）、`wasm.json`（`abi: 1`）与 `requires` 能力清单均无变化；升级主程序后，基于新版 128 MiB SDK 构建的插件立即获得 128 MiB 请求协议转换空间，旧版 SDK 插件自动从 4 MiB 放宽至 16 MiB（若需 128 MiB，使用新版 `agent2api-wasm-sdk` 重新构建即可）。
+  - **旧版主程序（`<= 3.7.4`）**：仍执行 4 MiB `protocol.request` 限制并折算为 503，升级主程序即可解决。
+
+### 2026-12（3.6.11-beta.1 之后）：脚本插件提供商支持图片生成与图片编辑通道，模型能力覆盖开放生图/修图开关
+
+**变更内容**
+
+1. **脚本插件宿主新增图片通道**：
+   - 脚本插件宿主现已实现 `images.capabilities`、`images.generate` 与 `images.edit` 操作；
+   - 网关 `/v1/images/generations` 与 `/v1/images/edits` 会将请求路由到脚本插件宿主的 `(options.fetch || fetch)`，按标准 OpenAI 图片生成（JSON）与图片编辑（`multipart/form-data` 或 JSON 回退）发送至 `{baseURL}/images/generations` / `{baseURL}/images/edits`，支持插件在 `auth.loader` 的自定义 `fetch` 中拦截处理，并经分片流式回传响应（上限 96 MiB）；
+   - 脚本模型目录缓存恢复时不再强制覆盖 `output_modalities` 为纯文本，完整保留模型的 `kind`、`input_modalities` 与 `output_modalities`。
+2. **模型能力覆盖接口开放图片生成/编辑开关**：
+   - `POST /api/models/capabilities` 新增支持 `supportsImageGeneration` 与 `supportsImageEditing`（同时兼容 `supports_image_generation`、`supports_image_editing` 别名），允许为任意非自定义提供商模型显式开启或关闭生图/修图能力。
+
+**生效版本**：主程序 `3.6.11-beta.1` 之后的下一个发布版本。
+
+**兼容性**
+
+- 现有脚本插件无需修改协议或重新打包：只要模型在目录中声明了 `output_modalities: ["image"]` 或 `kind: "image"`（或用户在模型能力覆盖中显式开启 `supportsImageGeneration` / `supportsImageEditing`），即可直接通过 `/v1/images/generations` 与 `/v1/images/edits` 调用。
+- 不涉及 WASM `pack.json` / `wasm.json` 格式变化，旧插件与旧配置完全兼容。
+
 每次调整插件协议、宿主能力或体积 / 资源上限，都在这里记录「变了什么、从哪个版本起生效、旧插件怎么办」。
+
+### 2026-12（3.7.3 之后）：`desktop.launch.v1` 新增 `presence_file` 标记文件存储与 `keyring` 清空支持
+
+- **变更内容**
+  - `wasm.json` 的 `desktop_launch.clients[].resources[].storage` 新增 `"kind": "presence_file"`（字段 `location: { root, path }`，遵循既有安全路径校验与 Linux `home`/`installation` 限制，文件上限 4 KiB）：`desktop.launch.read` 暴露布尔存在态；`desktop.launch.prepare` 仅接受布尔值（`true` 原子创建空文件，`false` 删除文件），并与 `json_file`/`sqlite`/`keyring` 一致纳入文件锁、CAS 冲突检测、加密备份和一键原样回滚。
+  - `"kind": "keyring"` 在 `desktop.launch.prepare` 中新增接受 `null` 作为删除该 Windows 凭据库条目的指令（同时保留加密备份，支持「恢复原凭证」还原）。
+  - 宿主切号契约 `storage` 列表更新为 `["json_file", "sqlite", "keyring", "presence_file"]`，官方 `agent2api-wasm-antigravity` 同步适配 Antigravity 2.41+ 统一登录双槽位切号。
+- **生效版本**：主程序 `3.7.3` 之后的发布版本、更新后的 `agent2api-wasm-antigravity` 与内置「Agent2API 插件制作」Skill（`1.0.11`）。
+- **兼容性与迁移**
+  - **既有插件 100% 向后兼容**：`pack.json`（`protocol: 1`）与 `wasm.json`（`abi: 1`）无破坏性变更，未声明 `presence_file` 且仅向 `keyring` 传入对象的既有插件无需任何改动。
+  - **使用 `presence_file` 或 `keyring: null` 的新版插件 + 旧版主程序（`<= 3.7.3`）**：旧版主程序加载时会因不识别 `presence_file` 而拦截清单，或写入阶段拒绝 `keyring` 的 `null` 值；请先升级主程序再升级插件。
+
+### 2026-12（3.6.11 之后）：提供商插件 `wasm.json` 新增静态关键词替换声明（`sanitize_rules`）
+
+- **变更内容**
+  - `wasm.json` 新增可选字段 `sanitize_rules`（无需新增 `requires` 能力），允许提供商插件静态声明专属出站关键词替换规则（单插件最多 32 条，匹配与替换内容各最多 1024 字符，支持 `literal` / `regex`、正则删除重复清理与 `roles` 角色限定）。
+  - 严格隔离生效范围：插件声明的规则**仅对该插件自身生效**，不受全局「应用提供商范围」限制、也不污染全局词表或其他提供商；若全局词表同时作用于该提供商，按「全局词表 → 插件规则」顺序执行；全局关键词替换总开关关闭时一并停用。
+  - 透明可控与持久化：用户可在「设置 → 安全 → 关键词替换 → 插件自带规则」按来源查看、启停、编辑、删除或一键恢复插件默认规则；用户的修改与删除按规则 ID 持久化，插件升级或重启不会覆盖，卸载插件时自动清理。
+- **生效版本**：主程序 `3.6.11` 之后的发布版本及内置「Agent2API 插件制作」Skill（`1.0.10`）。
+- **兼容性与迁移**
+  - **既有插件 100% 向后兼容**：`pack.json`（`protocol: 1`）与 `wasm.json`（`abi: 1`）无破坏性变更，未声明 `sanitize_rules` 的插件行为完全不变。
+  - **声明 `sanitize_rules` 的插件 + 旧版主程序（`<= 3.6.11`）**：旧版主程序加载清单时会因严格字段校验拒绝未知字段 `sanitize_rules`，请先升级主程序再安装此类插件。
 
 ### 2026-12（3.6.8 之后）：放宽通用网页授权登录回调（多阶段回调、自定义参数/无 `state`、`POST` 表单回调、双通道轮询完成与路径绑定网关回调）
 

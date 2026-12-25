@@ -382,6 +382,23 @@ pub async fn handle(
                 .ok_or_else(|| "缺少 enabled 布尔值".to_string())?;
             set_enabled(connection, id, enabled).await
         }
+        ("GET", p) if p.starts_with("/api/client-collectors/") && p.ends_with("/export") => {
+            let raw_id = p
+                .strip_prefix("/api/client-collectors/")
+                .and_then(|rest| rest.strip_suffix("/export"))
+                .map(|rest| rest.trim_end_matches('/'))
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| "缺少插件标识 id".to_string())?;
+            let pack_id = percent_decode_segment(raw_id)?;
+            let (filename, bytes) = tokio::task::spawn_blocking(move || {
+                agent2api_server::server::core::local_direct::manifest::export_pack_zip(&pack_id)
+            })
+            .await
+            .map_err(|err| format!("采集插件导出任务中断：{err}"))??;
+            Ok(agent2api_server::server::core::plugin_host::export::export_zip_json(
+                filename, bytes,
+            ))
+        }
         ("POST", "/api/client-collectors/uninstall") => {
             let id = body
                 .and_then(|v| v.get("id"))
@@ -698,7 +715,27 @@ async fn third_party_prepare(connection: Option<&str>, payload: &Value) -> Resul
         .unwrap_or("")
         .trim();
 
-    let (bytes, expected_id, expected_version, expected_sha256, install_source, repository, source_label) =
+    let non_empty = |value: Option<&Value>| -> Option<String> {
+        value
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+
+    let (
+        bytes,
+        expected_id,
+        expected_version,
+        expected_sha256,
+        install_source,
+        repository,
+        source_label,
+        release_notes,
+        release_page,
+        published_at,
+        prerelease,
+    ) =
         match source_kind {
             "community_wasm" | "custom_source" => {
                 let id = payload
@@ -783,6 +820,10 @@ async fn third_party_prepare(connection: Option<&str>, payload: &Value) -> Resul
                     source,
                     repo,
                     label,
+                    non_empty(entry.get("notes")),
+                    non_empty(entry.get("page")),
+                    non_empty(entry.get("publishedAt")),
+                    entry.get("prerelease").and_then(Value::as_bool).unwrap_or(false),
                 )
             }
             "github_repo" => {
@@ -816,6 +857,10 @@ async fn third_party_prepare(connection: Option<&str>, payload: &Value) -> Resul
                     source,
                     Some(repo.clone()),
                     format!("GitHub 仓库 · {repo}"),
+                    non_empty(inspected.get("notes")),
+                    non_empty(inspected.get("page")),
+                    non_empty(inspected.get("publishedAt")),
+                    inspected.get("prerelease").and_then(Value::as_bool).unwrap_or(false),
                 )
             }
             _ => return Err("不支持的第三方插件来源类型".to_string()),
@@ -894,6 +939,10 @@ async fn third_party_prepare(connection: Option<&str>, payload: &Value) -> Resul
         "permissionsExpanded": permissions_expanded,
         "repository": repository,
         "homepage": prepared.homepage().map(str::to_string).or_else(|| repository.as_ref().map(|r| format!("https://github.com/{r}"))),
+        "releaseNotes": release_notes,
+        "releasePage": release_page,
+        "publishedAt": published_at,
+        "prerelease": prerelease,
     });
 
     let token = random_hex(16);
@@ -957,4 +1006,33 @@ async fn third_party_confirm(connection: Option<&str>, payload: &Value) -> Resul
         sync::wake();
     }
     Ok(json!({ "kind": "local_collector", "collectorPack": saved }))
+}
+
+fn percent_decode_segment(input: &str) -> Result<String, String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hi = bytes.get(i + 1).ok_or_else(|| "插件标识编码无效".to_string())?;
+            let lo = bytes.get(i + 2).ok_or_else(|| "插件标识编码无效".to_string())?;
+            let hex = |b: u8| match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                b'A'..=b'F' => Some(b - b'A' + 10),
+                _ => None,
+            };
+            let decoded = hex(*hi).ok_or_else(|| "插件标识编码无效".to_string())? * 16
+                + hex(*lo).ok_or_else(|| "插件标识编码无效".to_string())?;
+            if decoded == 0 || decoded == b'/' || decoded == b'\\' {
+                return Err("插件标识包含非法路径字符".to_string());
+            }
+            out.push(decoded);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "插件标识编码无效".to_string())
 }
